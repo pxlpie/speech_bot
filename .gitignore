@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Env
+.env
+.env.local
+
+# Модели/данные
+/models/
+
+# Состояние бота (содержит id групп)
+bot_state.json
+
+# venv и OS
+.venv/
+venv/
+.DS_Store

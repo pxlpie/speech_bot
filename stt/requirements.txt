@@ -1,0 +1,15 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+numpy==2.1.3
+
+# GigaAM backend (sherpa-onnx int8, без PyTorch)
+sherpa-onnx==1.13.2
+
+# faster-whisper (fallback backend)
+# ускорить установку можно флагом --extra-index-url на CPU wheels в Dockerfile
+faster-whisper==1.1.1
+
+pytest==8.3.4
+pytest-asyncio==0.25.2
+httpx==0.28.1

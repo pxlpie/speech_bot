@@ -1,0 +1,290 @@
+"""Обработчики сообщений бота: приём голосовых/аудио/видео и расшифровка."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+from aiogram import Bot, Router, F
+from aiogram.enums import ParseMode
+from aiogram.types import ChatMemberUpdated, Document, Message
+from aiogram.filters import CommandStart, CommandObject, Command
+
+from .config import settings
+from .state import BotState
+from .stt_client import STTError, SttClient
+
+logger = logging.getLogger("bot.handlers")
+
+router = Router()
+
+# семафор, ограничивающий число одновременных расшифровок
+semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
+
+# динамическое состояние (пауза, allowlist групп)
+state = BotState(settings.state_file)
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in settings.admin_ids
+
+
+def _is_authorized(user_id: int | None) -> bool:
+    if not settings.allowed_users:
+        return False
+    return user_id in settings.allowed_users
+
+
+def _is_private(message: Message) -> bool:
+    return message.chat.type == "private"
+
+
+def _is_group_allowed(message: Message) -> bool:
+    # в приватном чате и в группе действует allowlist групп
+    if message.chat.type == "private":
+        return True
+    return state.is_group_allowed(message.chat.id)
+
+
+def _auto_allow_group(message: Message) -> None:
+    """Авто-разрешение группы при первом взаимодействии.
+
+    Покрывает случай, когда бот уже находился в группе до того, как был
+    задеплоен обработчик my_chat_member (событие добавления не пришло).
+    """
+    if message.chat.type == "private":
+        return
+    if state.is_group_allowed(message.chat.id):
+        return
+    title = getattr(message.chat, "title", "") or ""
+    state.allow_group(message.chat.id, title)
+    logger.info("Группа %s разрешена автоматически (первое сообщение)", message.chat.id)
+
+
+async def _deny(message: Message, text: str) -> None:
+    try:
+        await message.answer(text)
+    except Exception:
+        logger.debug("Не удалось отправить сообщение о доступе", exc_info=True)
+
+
+async def _reject_non_admin(message: Message) -> bool:
+    """Если сообщение в личке и автор не админ — пишем и возвращаем True."""
+    user_id = message.from_user.id if message.from_user else None
+    if _is_private(message) and not _is_admin(user_id):
+        await _deny(message, "Доступ запрещён. Команда доступна только администратору бота.")
+        return True
+    return False
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message):
+    """Краткое описание бота.
+
+    - в личке: только для ALLOWED_USERS;
+    - в группе: отвечает любому участнику (группа должна быть разрешена).
+    """
+    if _is_private(message):
+        if not _is_authorized(message.from_user.id if message.from_user else None):
+            await _deny(message, "Доступ запрещён.")
+            return
+    elif not _is_group_allowed(message):
+        return
+    await message.answer(
+        "Привет! Я расшифровываю аудио в текст.\n\n"
+        "Просто отправь мне голосовое сообщение, аудио, видео, "
+        "видеокружок или документ с аудио/видео — и я верну тебе его текст.\n\n"
+        "Администраторы также могут управлять мной командами в личке: "
+        "/pause, /resume, /status, /listgroups."
+    )
+
+
+def _get_media(message: Message) -> tuple[str, str] | None:
+    """Вернуть (file_id, caption) для первого вложения с аудио/видео."""
+    if message.voice:
+        return message.voice.file_id, ""
+    if message.audio:
+        return message.audio.file_id, message.audio.file_name or ""
+    if message.video:
+        return message.video.file_id, ""
+    if message.video_note:
+        return message.video_note.file_id, ""
+    if message.document:
+        doc: Document = message.document
+        if _is_media_document(doc):
+            return doc.file_id, doc.file_name or ""
+    return None
+
+
+def _is_media_document(doc: Document) -> bool:
+    mime = (doc.mime_type or "").lower()
+    media = ("audio/", "video/", "application/ogg", "application/octet-stream")
+    return any(mime.startswith(m) for m in media) or _has_audio_ext(doc.file_name or "")
+
+
+def _has_audio_ext(name: str) -> bool:
+    ext = Path(name).suffix.lower()
+    return ext in {
+        ".ogg", ".oga", ".opus", ".mp3", ".wav", ".flac", ".m4a", ".aac",
+        ".mp4", ".mkv", ".webm", ".mov", ".mpeg", ".mpg", ".aiff", ".aif",
+    }
+
+
+@router.message(F.voice | F.audio | F.video | F.video_note | F.document)
+async def handle_media(message: Message, bot: Bot):
+    user_id = message.from_user.id if message.from_user else None
+
+    # Глобальная пауза (работает и в личке, и в группах)
+    if state.paused:
+        return
+
+    is_private = _is_private(message)
+
+    # Группы: работаем только в разрешённых; в разрешённой группе распознавание
+    # доступно ВСЕМ участникам (без проверки ALLOWED_USERS)
+    if not is_private:
+        _auto_allow_group(message)
+        if not _is_group_allowed(message):
+            logger.info("Бот не разрешён в группе %s", message.chat.id)
+            return
+    else:
+        # Личное сообщение: доступ только для ALLOWED_USERS
+        if not _is_authorized(user_id):
+            logger.info("Доступ запрещён для user_id=%s", user_id)
+            await _deny(message, "Доступ запрещён.")
+            return
+
+    media = _get_media(message)
+    if not media:
+        await message.reply("Этот формат не поддерживается. Пришлите голосовое, аудио, видео или файл.")
+        return
+
+    file_id, _caption = media
+    status_message: Message | None = None
+
+    tmpdir = tempfile.mkdtemp(prefix="bot_media_")
+    client = SttClient()
+    try:
+        file_info = await bot.get_file(file_id)
+        if file_info is None or file_info.file_size is None:
+            await message.reply("Не удалось получить файл.")
+            return
+
+        # Проверяем размер ДО скачивания
+        if file_info.file_size > settings.max_file_mb * 1024 * 1024:
+            await message.reply(
+                f"Файл слишком большой: {file_info.file_size / (1024*1024):.1f} MB "
+                f"(лимит {settings.max_file_mb} MB)"
+            )
+            return
+
+        ext = Path(file_info.file_path or "audio").suffix or ".bin"
+        local_path = os.path.join(tmpdir, "input" + ext)
+        await bot.download_file(file_info.file_path, destination=local_path)
+
+        # Если файл большой по продолжительности — показываем статус, потом редактируем
+        # (длительность не знаем, ориентируемся на размер)
+        notified_long = file_info.file_size > 1_000_000  # условно > 1 MB
+        if notified_long:
+            status_message = await message.reply("Расшифровываю…")
+
+        async with semaphore:
+            try:
+                text = await client.transcribe_file(local_path, language=settings.allowed_languages)
+            except STTError as exc:
+                if status_message:
+                    await status_message.edit_text(f"Ошибка расшифровки: {exc}")
+                else:
+                    await message.reply(f"Ошибка расшифровки: {exc}")
+                return
+
+        if not text:
+            text = "(пустая расшифровка)"
+
+        if status_message:
+            await status_message.edit_text(text)
+        else:
+            await message.reply(text)
+
+    except Exception as exc:
+        logger.exception("Ошибка обработки сообщения")
+        try:
+            if status_message:
+                await status_message.edit_text("Произошла внутренняя ошибка при обработке файла.")
+            else:
+                await message.reply("Произошла внутренняя ошибка при обработке файла.")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --- Команды администратора (только в личке) ---
+
+@router.message(Command("pause"))
+async def cmd_pause(message: Message):
+    if await _reject_non_admin(message):
+        return
+    state.set_paused(True)
+    await message.answer("⏸ Бот приостановлен. Для возобновления — /resume.")
+
+
+@router.message(Command("resume"))
+async def cmd_resume(message: Message):
+    if await _reject_non_admin(message):
+        return
+    state.set_paused(False)
+    await message.answer("▶ Бот снова работает. Пауза снята.")
+
+
+@router.message(Command("status"))
+async def cmd_status(message: Message):
+    if await _reject_non_admin(message):
+        return
+    psu = "приостановлен" if state.paused else "активен"
+    groups = state.allowed_groups
+    lines = [
+        f"Статус бота: <b>{psu}</b>",
+        f"Разрешённых групп: {len(groups)}",
+    ]
+    if groups:
+        lines.append("Группы:")
+        lines.extend(f"  • {title or gid} (id={gid})" for gid, title in groups.items())
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("listgroups"))
+async def cmd_listgroups(message: Message):
+    if await _reject_non_admin(message):
+        return
+    groups = state.allowed_groups
+    if not groups:
+        await message.answer("Разрешённых групп пока нет.")
+        return
+    lines = ["Разрешённые группы:"]
+    lines.extend(f"  • {title or gid} (id={gid})" for gid, title in groups.items())
+    await message.answer("\n".join(lines))
+
+
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated):
+    """Авто-разрешение группы: при добавлении бота в группу она сразу заносится
+    в allowlist, и бот пишет приветствие с подтверждением."""
+    new_status = event.new_chat_member.status
+    if new_status in {"member", "administrator"} and event.chat.type != "private":
+        chat_id = event.chat.id
+        title = getattr(event.chat, "title", "") or ""
+        state.allow_group(chat_id, title)
+        logger.info("Группа %s разрешена автоматически", chat_id)
+        try:
+            await event.answer(
+                "Привет! Я расшифровываю аудио в текст.\n\n"
+                "Эта группа добавлена в список разрешённых — я уже работаю здесь. "
+                "Просто отправь мне голосовое, аудио, видео, видеокружок или документ."
+            )
+        except Exception:
+            logger.debug("Не удалось отправить приветствие группе", exc_info=True)

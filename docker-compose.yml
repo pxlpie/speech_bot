@@ -1,0 +1,78 @@
+services:
+  stt:
+    build:
+      context: ./stt
+      dockerfile: Dockerfile
+    container_name: stt
+    # порт НЕ публикуем наружу — только внутренняя сеть
+    # ports:
+    #   - "8000:8000"   # закомментировано: только внутренний доступ
+    expose:
+      - "8000"
+    environment:
+      STT_HOST: 0.0.0.0
+      STT_PORT: 8000
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-gigaam-v4}
+      DEVICE: ${DEVICE:-cpu}
+      COMPUTE_TYPE: ${COMPUTE_TYPE:-int8}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      MAX_SEGMENT_SECONDS: ${MAX_SEGMENT_SECONDS:-30}
+      GIGAAM_MODEL_PATH: /models/gigaam-v4
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_MODEL_PATH: ${WHISPER_MODEL_PATH:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - stt_models:/models
+    # первый запуск скачивает веса GigaAM-v4
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python /app/scripts/download_models.py &&
+        uvicorn stt.main:app --host 0.0.0.0 --port 8000 --workers 1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 5
+    networks:
+      - stt_net
+    restart: unless-stopped
+
+  bot:
+    build:
+      context: ./bot
+      dockerfile: Dockerfile
+    container_name: tg_stt_bot
+    depends_on:
+      stt:
+        condition: service_healthy
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      STT_URL: http://stt:8000/v1/audio/transcriptions
+      STT_MODEL: ${STT_MODEL:-gigaam-v4}
+      ALLOWED_USERS: ${ALLOWED_USERS}
+      MAX_FILE_MB: ${MAX_FILE_MB:-25}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      ALLOWED_LANGUAGES: ${ALLOWED_LANGUAGES:-ru}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # путь к файлу состояния внутри контейнера (в volume)
+      STATE_FILE: /data/bot_state.json
+    volumes:
+      - bot_state:/data
+    # long polling — внешний порт не нужен
+    networks:
+      - stt_net
+    restart: unless-stopped
+
+volumes:
+  stt_models:
+    name: stt_models
+  bot_state:
+    name: bot_state
+
+networks:
+  stt_net:
+    name: stt_net
+    driver: bridge
