@@ -92,15 +92,34 @@ async def cmd_start(message: Message):
         if not _is_authorized(message.from_user.id if message.from_user else None):
             await _deny(message, "Доступ запрещён.")
             return
+        is_admin = _is_admin(message.from_user.id if message.from_user else None)
     elif not _is_group_allowed(message):
         return
-    await message.answer(
-        "Привет! Я расшифровываю аудио в текст.\n\n"
-        "Просто отправь мне голосовое сообщение, аудио, видео, "
-        "видеокружок или документ с аудио/видео — и я верну тебе его текст.\n\n"
-        "Администраторы также могут управлять мной командами в личке: "
-        "/pause, /resume, /status, /listgroups."
-    )
+    else:
+        is_admin = False
+
+    lines = [
+        "Привет! Я расшифровываю аудио в текст.",
+        "",
+        "Просто отправьте голосовое, аудио, видео, видеокружок "
+        "или документ с аудио/видео — и я верну текст.",
+    ]
+
+    if is_admin:
+        lines += [
+            "",
+            "<b>Команды администратора (в личке):</b>",
+            "/allowgroup — добавить группу по ID",
+            "/revokegroup — отозвать доступ группы по ID",
+            "/listgroups — список разрешённых групп",
+            "/status — статус и группы",
+            "/pause — приостановить бота",
+            "/resume — возобновить бота",
+            "",
+            "ID группы выводится в приветственном сообщении бота в самой группе.",
+        ]
+
+    await message.answer("\n".join(lines))
 
 
 def _get_media(message: Message) -> tuple[str, str] | None:
@@ -245,15 +264,19 @@ async def cmd_resume(message: Message):
 async def cmd_status(message: Message):
     if await _reject_non_admin(message):
         return
-    psu = "приостановлен" if state.paused else "активен"
     groups = state.allowed_groups
     lines = [
-        f"Статус бота: <b>{psu}</b>",
+        "Статус бота: ✅" if not state.paused else "Статус бота: ⛔",
         f"Разрешённых групп: {len(groups)}",
     ]
     if groups:
-        lines.append("Группы:")
-        lines.extend(f"  • {title or gid} (id={gid})" for gid, title in groups.items())
+        lines.append("")
+        for gid, title in groups.items():
+            lines.append(title or str(gid))
+            lines.append(f"id: <code>{gid}</code>")
+            lines.append("")
+        # убираем последнюю пустую строку
+        lines.pop()
     await message.answer("\n".join(lines))
 
 
@@ -266,8 +289,60 @@ async def cmd_listgroups(message: Message):
         await message.answer("Разрешённых групп пока нет.")
         return
     lines = ["Разрешённые группы:"]
-    lines.extend(f"  • {title or gid} (id={gid})" for gid, title in groups.items())
+    for gid, title in groups.items():
+        lines.append("")
+        lines.append(title or str(gid))
+        lines.append(f"id: <code>{gid}</code>")
     await message.answer("\n".join(lines))
+
+
+@router.message(Command("allowgroup"))
+async def cmd_allow_group(message: Message, command: CommandObject):
+    """Добавить группу в список разрешённых по её числовому ID.
+
+    Формат: /allowgroup <chat_id>
+    ID группы можно узнать: в приветственном сообщении, которое бот пишет
+    в группу при добавлении, или через /status, /listgroups.
+    """
+    if await _reject_non_admin(message):
+        return
+    group_id = (command.args or "").strip()
+    if not group_id or not group_id.lstrip("-").isdigit():
+        await message.answer(
+            "Укажите числовой ID группы, например:\n/allowgroup -1001234567890\n"
+            "ID группы выводится в приветственном сообщении бота в группе."
+        )
+        return
+    chat_id = int(group_id)
+    added = state.allow_group(chat_id)
+    if added:
+        await message.answer(f"Группа (id={chat_id}) добавлена в список разрешённых.")
+        logger.info("Админ %s разрешил группу %s по команде", message.from_user.id, chat_id)
+    else:
+        await message.answer(f"Группа (id={chat_id}) уже была в списке разрешённых.")
+
+
+@router.message(Command("revokegroup"))
+async def cmd_revoke_group(message: Message, command: CommandObject):
+    """Отозвать ранее выданное разрешение группы по её ID.
+
+    Формат: /revokegroup <chat_id>
+    """
+    if await _reject_non_admin(message):
+        return
+    group_id = (command.args or "").strip()
+    if not group_id or not group_id.lstrip("-").isdigit():
+        await message.answer(
+            "Укажите числовой ID группы, например:\n/revokegroup -1001234567890"
+        )
+        return
+    chat_id = int(group_id)
+    removed = state.disallow_group(chat_id)
+    if removed:
+        await message.answer(f"Доступ группы (id={chat_id}) отозван.")
+        logger.info("Админ %s отозвал доступ группы %s", message.from_user.id, chat_id)
+    else:
+        await message.answer(f"Группа (id={chat_id}) не была в списке разрешённых.")
 
 
 @router.my_chat_member()
@@ -284,7 +359,8 @@ async def on_my_chat_member(event: ChatMemberUpdated):
             await event.answer(
                 "Привет! Я расшифровываю аудио в текст.\n\n"
                 "Эта группа добавлена в список разрешённых — я уже работаю здесь. "
-                "Просто отправь мне голосовое, аудио, видео, видеокружок или документ."
+                "Просто отправь мне голосовое, аудио, видео, видеокружок или документ.\n\n"
+                f"ID этой группы: <code>{chat_id}</code>"
             )
         except Exception:
             logger.debug("Не удалось отправить приветствие группе", exc_info=True)
