@@ -25,7 +25,6 @@
 - [Работа в группах](#работа-в-группах)
 - [Добавление/смена STT-модели](#добавлениесмена-stt-модели)
 - [Проверка работоспособности](#проверка-работоспособности)
-- [Локальный запуск без Docker (macOS)](#локальный-запуск-без-docker-macos)
 - [CUDA (GPU)](#cuda-gpu)
 - [Тесты](#тесты)
 - [Лицензия](#лицензия)
@@ -234,30 +233,6 @@ docker compose exec stt curl -X POST http://localhost:8000/v1/audio/transcriptio
 
 Проверка бота: напишите боту голосовое в личке (если вы в `ALLOWED_USERS`) или
 добавьте его в группу и отправьте голосовое там.
-
----
-
-## Локальный запуск без Docker (macOS)
-
-```bash
-# 1. venv и зависимости
-python3 -m venv .venv
-.venv/bin/pip install -U pip
-.venv/bin/pip install fastapi "uvicorn[standard]" python-multipart numpy httpx aiogram sherpa-onnx faster-whisper huggingface_hub
-
-# 2. веса модели
-mkdir -p models/gigaam-v4
-GIGAAM_MODEL_PATH="$PWD/models/gigaam-v4" .venv/bin/python stt/scripts/download_models.py
-
-# 3. env и запуск
-set -a && . ./.env && set +a
-PYTHONPATH="stt" .venv/bin/uvicorn stt.main:app --host 127.0.0.1 --port 8000 &   # STT
-.venv/bin/python -m bot.main &                                                 # бот
-```
-
-> **Почему `PYTHONPATH="stt"`:** пакет лежит в `stt/stt/`, поэтому модуль
-> `stt.main:app` импортируется только если каталог `stt/` в пути. В Docker
-> (`WORKDIR=/app`) это работает автоматически.
 
 ---
 
