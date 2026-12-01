@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import shutil
@@ -224,10 +225,15 @@ async def handle_media(message: Message, bot: Bot):
         if not text:
             text = "(пустая расшифровка)"
 
+        # Выводим текст в виде свёрнутой цитаты, чтобы длинная расшифровка
+        # не занимала весь экран большим полотном. Клиент может раскрыть её.
+        quote_text = html.escape(text)
+        formatted = f"<blockquote expandable>{quote_text}</blockquote>"
+
         if status_message:
-            await status_message.edit_text(text)
+            await status_message.edit_text(formatted)
         else:
-            await message.reply(text)
+            await message.reply(formatted)
 
     except Exception as exc:
         logger.exception("Ошибка обработки сообщения")
