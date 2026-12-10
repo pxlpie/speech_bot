@@ -127,6 +127,11 @@ def _get_media(message: Message) -> tuple[str, str] | None:
 
 def _is_media_document(doc: Document) -> bool:
     mime = (doc.mime_type or "").lower()
+    # Гифки не расшифровываем: ни как документа с mime image/gif,
+    # ни как файла с расширением .gif.
+    ext = Path(doc.file_name or "").suffix.lower()
+    if mime == "image/gif" or ext == ".gif":
+        return False
     media = ("audio/", "video/", "application/ogg", "application/octet-stream")
     return any(mime.startswith(m) for m in media) or _has_audio_ext(doc.file_name or "")
 
