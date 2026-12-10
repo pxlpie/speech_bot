@@ -58,6 +58,16 @@ async def _deny(message: Message, text: str) -> None:
         logger.debug("Не удалось отправить сообщение о доступе", exc_info=True)
 
 
+async def _send_temporary(message: Message, text: str, delete_after: float = 60.0) -> None:
+    """Отправить временное сообщение и удалить его через delete_after секунд."""
+    try:
+        sent = await message.answer(text)
+        await asyncio.sleep(delete_after)
+        await sent.delete()
+    except Exception:
+        logger.debug("Не удалось отправить/удалить временное сообщение", exc_info=True)
+
+
 async def _reject_non_admin(message: Message) -> bool:
     """Если сообщение в личке и автор не админ — пишем и возвращаем True."""
     user_id = message.from_user.id if message.from_user else None
@@ -148,6 +158,12 @@ def _has_audio_ext(name: str) -> bool:
 async def handle_media(message: Message, bot: Bot):
     user_id = message.from_user.id if message.from_user else None
 
+    # Гифки (анимации) не расшифровываем: они приходят как video/mp4 с
+    # признаком message.animation и у ffmpeg/STT падают в ошибку 500.
+    if message.animation is not None:
+        logger.info("Гифка/анимация игнорируется (chat=%s)", message.chat.id)
+        return
+
     # Глобальная пауза (работает и в личке, и в группах)
     if state.paused:
         return
@@ -218,10 +234,17 @@ async def handle_media(message: Message, bot: Bot):
                     logger.debug("Не удалось удалить сообщение «Не расслышал»", exc_info=True)
                 return
             except STTError as exc:
-                if status_message:
-                    await status_message.edit_text(f"Ошибка расшифровки: {exc}")
-                else:
-                    await message.reply(f"Ошибка расшифровки: {exc}")
+                # Ошибка расшифровки — короткое дружелюбное сообщение, удаляем через минуту.
+                logger.debug("Ошибка расшифровки: %s", exc)
+                try:
+                    if status_message:
+                        await status_message.edit_text("Непонятно 🫠")
+                        await asyncio.sleep(60)
+                        await status_message.delete()
+                    else:
+                        await _send_temporary(message, "Непонятно 🫠", 60)
+                except Exception:
+                    logger.debug("Не удалось удалить сообщение об ошибке", exc_info=True)
                 return
 
         if not text:
@@ -241,11 +264,13 @@ async def handle_media(message: Message, bot: Bot):
         logger.exception("Ошибка обработки сообщения")
         try:
             if status_message:
-                await status_message.edit_text("Произошла внутренняя ошибка при обработке файла.")
+                await status_message.edit_text("Непонятно 🫠")
+                await asyncio.sleep(60)
+                await status_message.delete()
             else:
-                await message.reply("Произошла внутренняя ошибка при обработке файла.")
+                await _send_temporary(message, "Непонятно 🫠", 60)
         except Exception:
-            pass
+            logger.debug("Не удалось оформить сообщение об ошибке", exc_info=True)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
