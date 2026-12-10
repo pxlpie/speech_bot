@@ -18,6 +18,10 @@ class STTError(Exception):
     """Ошибка STT-сервера."""
 
 
+class STTEmptyResult(STTError):
+    """STT не нашёл речи в аудио (пустая расшифровка)."""
+
+
 class SttClient:
     """HTTP-клиент с повторными попытками и ограничением количества файла."""
 
@@ -72,7 +76,7 @@ class SttClient:
             raise STTError("Некорректный ответ STT-сервера") from exc
         text = (payload.get("text") or "").strip()
         if not text:
-            raise STTError("STT вернул пустую расшифровку")
+            raise STTEmptyResult("STT вернул пустую расшифровку")
         return text
 
     @staticmethod

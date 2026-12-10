@@ -17,7 +17,7 @@ from aiogram.filters import CommandStart, CommandObject, Command
 
 from .config import settings
 from .state import BotState
-from .stt_client import STTError, SttClient
+from .stt_client import STTEmptyResult, STTError, SttClient
 
 logger = logging.getLogger("bot.handlers")
 
@@ -49,21 +49,6 @@ def _is_group_allowed(message: Message) -> bool:
     if message.chat.type == "private":
         return True
     return state.is_group_allowed(message.chat.id)
-
-
-def _auto_allow_group(message: Message) -> None:
-    """Авто-разрешение группы при первом взаимодействии.
-
-    Покрывает случай, когда бот уже находился в группе до того, как был
-    задеплоен обработчик my_chat_member (событие добавления не пришло).
-    """
-    if message.chat.type == "private":
-        return
-    if state.is_group_allowed(message.chat.id):
-        return
-    title = getattr(message.chat, "title", "") or ""
-    state.allow_group(message.chat.id, title)
-    logger.info("Группа %s разрешена автоматически (первое сообщение)", message.chat.id)
 
 
 async def _deny(message: Message, text: str) -> None:
@@ -167,7 +152,6 @@ async def handle_media(message: Message, bot: Bot):
     # Группы: работаем только в разрешённых; в разрешённой группе распознавание
     # доступно ВСЕМ участникам (без проверки ALLOWED_USERS)
     if not is_private:
-        _auto_allow_group(message)
         if not _is_group_allowed(message):
             logger.info("Бот не разрешён в группе %s", message.chat.id)
             return
@@ -215,6 +199,19 @@ async def handle_media(message: Message, bot: Bot):
         async with semaphore:
             try:
                 text = await client.transcribe_file(local_path, language=settings.allowed_languages)
+            except STTEmptyResult:
+                # В медиафайле не нашлось речи — показываем короткое сообщение
+                # и удаляем его через 15 секунд.
+                if status_message:
+                    await status_message.edit_text("Не расслышал")
+                else:
+                    status_message = await message.reply("Не расслышал")
+                try:
+                    await asyncio.sleep(15)
+                    await status_message.delete()
+                except Exception:
+                    logger.debug("Не удалось удалить сообщение «Не расслышал»", exc_info=True)
+                return
             except STTError as exc:
                 if status_message:
                     await status_message.edit_text(f"Ошибка расшифровки: {exc}")
@@ -353,19 +350,19 @@ async def cmd_revoke_group(message: Message, command: CommandObject):
 
 @router.my_chat_member()
 async def on_my_chat_member(event: ChatMemberUpdated):
-    """Авто-разрешение группы: при добавлении бота в группу она сразу заносится
-    в allowlist, и бот пишет приветствие с подтверждением."""
+    """При добавлении бота в группу — только приветствие.
+
+    Группа НЕ разрешается автоматически. Доступ выдаётся администратором
+    командой /allowgroup <chat_id> по ID из этого приветствия."""
     new_status = event.new_chat_member.status
     if new_status in {"member", "administrator"} and event.chat.type != "private":
         chat_id = event.chat.id
-        title = getattr(event.chat, "title", "") or ""
-        state.allow_group(chat_id, title)
-        logger.info("Группа %s разрешена автоматически", chat_id)
+        logger.info("Бот добавлен в группу %s (доступ подтверждается вручную)", chat_id)
         try:
             await event.answer(
                 "Привет! Я расшифровываю аудио в текст.\n\n"
-                "Эта группа добавлена в список разрешённых — я уже работаю здесь. "
-                "Просто отправь мне голосовое, аудио, видео, видеокружок или документ.\n\n"
+                "Эта группа ещё не разрешена. Чтобы я начал здесь работать, "
+                "администратор должен добавить её командой /allowgroup.\n\n"
                 f"ID этой группы: <code>{chat_id}</code>"
             )
         except Exception:
