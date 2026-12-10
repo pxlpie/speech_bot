@@ -106,23 +106,31 @@ Telegram --> bot (aiogram) --> HTTP POST /v1/audio/transcriptions --> STT-сер
 
 Требования: **Docker** и **docker compose** (plugin).
 
-1. **Получите токен бота** (см. [ниже](#как-получить-bot_token-через-botfather)).
-2. Скопируйте и заполните конфиг:
+1. **Склонируйте репозиторий:**
+   ```bash
+   git clone https://github.com/pxlpie/speech_bot.git
+   cd speech_bot
+   ```
+2. **Получите токен бота** (см. [ниже](#как-получить-bot_token-через-botfather)).
+3. Скопируйте и заполните конфиг:
    ```bash
    cp .env.example .env
    # отредактируйте .env: BOT_TOKEN, ALLOWED_USERS
    ```
-3. Соберите и запустите:
+4. Соберите и запустите:
    ```bash
    docker compose up -d --build
    ```
    При первом старте сервис `stt` скачает веса GigaAM-v4 в Docker volume
    (`stt_models`, ~260 МБ). Повторные старты веса не перекачивают.
-4. Логи: `docker compose logs -f`.
-5. Отправьте боту голосовое — получите расшифровку.
+5. Логи: `docker compose logs -f`.
+6. Отправьте боту голосовое — получите расшифровку.
 
 Остановка: `docker compose down`. С удалением volume с моделями:
 `docker compose down -v`.
+
+Обновление до последней версии: `git pull` из папки проекта, затем
+`docker compose up -d --build`.
 
 > **Внимание (вайб-кодинг):** установленные в файлах версии зависимостей и
 > сервисные настройки рассчитаны на типовой сценарий. Проверьте лимиты
