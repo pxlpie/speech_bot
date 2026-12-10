@@ -22,6 +22,10 @@ class STTEmptyResult(STTError):
     """STT не нашёл речи в аудио (пустая расшифровка)."""
 
 
+class STTFileTooLarge(STTError):
+    """Файл превышает допустимый размер (MAX_FILE_MB)."""
+
+
 class SttClient:
     """HTTP-клиент с повторными попытками и ограничением количества файла."""
 
@@ -40,7 +44,7 @@ class SttClient:
     def _validate_size(self, size: int) -> None:
         limit = self.max_file_mb * 1024 * 1024
         if size > limit:
-            raise STTError(f"Файл слишком большой: {size / (1024*1024):.1f} MB (лимит {self.max_file_mb} MB)")
+            raise STTFileTooLarge(f"Файл слишком большой: {size / (1024*1024):.1f} MB (лимит {self.max_file_mb} MB)")
 
     async def transcribe_file(self, file_path: str, language: str = "ru") -> str:
         """Отправить локальный файл на STT-сервер и вернуть текст."""
@@ -109,7 +113,7 @@ async def download_to_temp(bot_file_getter, file_id: str) -> str:
         raise STTError("Не удалось получить информацию о файле")
     size = file_info.file_size
     if size > settings.max_file_mb * 1024 * 1024:
-        raise STTError(f"Файл слишком большой: {size / (1024*1024):.1f} MB (лимит {settings.max_file_mb} MB)")
+        raise STTFileTooLarge(f"Файл слишком большой: {size / (1024*1024):.1f} MB (лимит {settings.max_file_mb} MB)")
 
     tmpdir = tempfile.mkdtemp(prefix="bot_stt_")
     ext = Path(file_info.file_path or "audio").suffix or ".bin"

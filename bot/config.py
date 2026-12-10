@@ -20,7 +20,7 @@ class BotSettings:
     allowed_users: set[int] = field(default_factory=set)
     admin_ids: set[int] = field(default_factory=set)
     state_file: str = "bot_state.json"
-    max_file_mb: int = 25
+    max_file_mb: int = 20
     max_concurrent_jobs: int = 1
     allowed_languages: str = "ru"
 
@@ -60,7 +60,7 @@ class BotSettings:
             allowed_users=allowed,
             admin_ids=admin_ids,
             state_file=os.environ.get("STATE_FILE", "bot_state.json"),
-            max_file_mb=int(os.environ.get("MAX_FILE_MB", "25")),
+            max_file_mb=int(os.environ.get("MAX_FILE_MB", "20")),
             max_concurrent_jobs=max_concurrent,
             allowed_languages=os.environ.get("ALLOWED_LANGUAGES", "ru"),
         )

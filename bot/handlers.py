@@ -12,12 +12,13 @@ from pathlib import Path
 
 from aiogram import Bot, Router, F
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import ChatMemberUpdated, Document, Message
 from aiogram.filters import CommandStart, CommandObject, Command
 
 from .config import settings
 from .state import BotState
-from .stt_client import STTEmptyResult, STTError, SttClient
+from .stt_client import STTEmptyResult, STTError, STTFileTooLarge, SttClient
 
 logger = logging.getLogger("bot.handlers")
 
@@ -56,16 +57,6 @@ async def _deny(message: Message, text: str) -> None:
         await message.answer(text)
     except Exception:
         logger.debug("Не удалось отправить сообщение о доступе", exc_info=True)
-
-
-async def _send_temporary(message: Message, text: str, delete_after: float = 60.0) -> None:
-    """Отправить временное сообщение и удалить его через delete_after секунд."""
-    try:
-        sent = await message.answer(text)
-        await asyncio.sleep(delete_after)
-        await sent.delete()
-    except Exception:
-        logger.debug("Не удалось отправить/удалить временное сообщение", exc_info=True)
 
 
 async def _reject_non_admin(message: Message) -> bool:
@@ -118,20 +109,25 @@ async def cmd_start(message: Message):
     await message.answer("\n".join(lines))
 
 
-def _get_media(message: Message) -> tuple[str, str] | None:
-    """Вернуть (file_id, caption) для первого вложения с аудио/видео."""
+def _get_media(message: Message) -> tuple[str, str, int | None] | None:
+    """Вернуть (file_id, caption, file_size) для первого вложения.
+
+    file_size берём прямо из сообщения (может быть None), чтобы проверить
+    лимит ДО вызова bot.get_file — который для слишком больших файлов
+    падает с ошибкой Telegram «file is too big».
+    """
     if message.voice:
-        return message.voice.file_id, ""
+        return message.voice.file_id, "", message.voice.file_size
     if message.audio:
-        return message.audio.file_id, message.audio.file_name or ""
+        return message.audio.file_id, message.audio.file_name or "", message.audio.file_size
     if message.video:
-        return message.video.file_id, ""
+        return message.video.file_id, "", message.video.file_size
     if message.video_note:
-        return message.video_note.file_id, ""
+        return message.video_note.file_id, "", message.video_note.file_size
     if message.document:
         doc: Document = message.document
         if _is_media_document(doc):
-            return doc.file_id, doc.file_name or ""
+            return doc.file_id, doc.file_name or "", doc.file_size
     return None
 
 
@@ -188,34 +184,33 @@ async def handle_media(message: Message, bot: Bot):
         await message.reply("Этот формат не поддерживается. Пришлите голосовое, аудио, видео или файл.")
         return
 
-    file_id, _caption = media
+    file_id, _caption, attach_size = media
     status_message: Message | None = None
+
+    # Проверяем размер ПО МЕТАДАННЫМ из сообщения — до bot.get_file,
+    # который для слишком больших файлов падает с «file is too big».
+    if attach_size is not None and attach_size > settings.max_file_mb * 1024 * 1024:
+        await message.reply(
+            f"Файл слишком большой: {attach_size / (1024*1024):.1f} MB "
+            f"(лимит {settings.max_file_mb} MB)"
+        )
+        return
 
     tmpdir = tempfile.mkdtemp(prefix="bot_media_")
     client = SttClient()
     try:
         file_info = await bot.get_file(file_id)
-        if file_info is None or file_info.file_size is None:
+        if file_info is None or file_info.file_path is None:
             await message.reply("Не удалось получить файл.")
-            return
-
-        # Проверяем размер ДО скачивания
-        if file_info.file_size > settings.max_file_mb * 1024 * 1024:
-            await message.reply(
-                f"Файл слишком большой: {file_info.file_size / (1024*1024):.1f} MB "
-                f"(лимит {settings.max_file_mb} MB)"
-            )
             return
 
         ext = Path(file_info.file_path or "audio").suffix or ".bin"
         local_path = os.path.join(tmpdir, "input" + ext)
         await bot.download_file(file_info.file_path, destination=local_path)
 
-        # Если файл большой по продолжительности — показываем статус, потом редактируем
-        # (длительность не знаем, ориентируемся на размер)
-        notified_long = file_info.file_size > 1_000_000  # условно > 1 MB
-        if notified_long:
-            status_message = await message.reply("Расшифровываю…")
+        # Сразу после приёма показываем «Расшифровываю…», чтобы в чате сохранить
+        # порядок сообщений, затем редактируем его в готовую расшифровку.
+        status_message = await message.reply("Расшифровываю…")
 
         async with semaphore:
             try:
@@ -233,18 +228,27 @@ async def handle_media(message: Message, bot: Bot):
                 except Exception:
                     logger.debug("Не удалось удалить сообщение «Не расслышал»", exc_info=True)
                 return
+            except STTFileTooLarge as exc:
+                # Файл превышает лимит — показываем явное сообщение, не «Непонятно».
+                text = str(exc) or "Файл слишком большой."
+                try:
+                    if status_message:
+                        await status_message.edit_text(text)
+                    else:
+                        await message.reply(text)
+                except Exception:
+                    logger.debug("Не удалось отправить сообщение о большом файле", exc_info=True)
+                return
             except STTError as exc:
-                # Ошибка расшифровки — короткое дружелюбное сообщение, удаляем через минуту.
+                # Ошибка расшифровки — короткое дружелюбное сообщение, не удаляем.
                 logger.debug("Ошибка расшифровки: %s", exc)
                 try:
                     if status_message:
                         await status_message.edit_text("Непонятно 🫠")
-                        await asyncio.sleep(60)
-                        await status_message.delete()
                     else:
-                        await _send_temporary(message, "Непонятно 🫠", 60)
+                        await message.reply("Непонятно 🫠")
                 except Exception:
-                    logger.debug("Не удалось удалить сообщение об ошибке", exc_info=True)
+                    logger.debug("Не удалось отправить сообщение об ошибке", exc_info=True)
                 return
 
         if not text:
@@ -260,17 +264,39 @@ async def handle_media(message: Message, bot: Bot):
         else:
             await message.reply(formatted)
 
+    except TelegramBadRequest as exc:
+        # Telegram не отдаёт файлы больше своего лимита («file is too big»).
+        if "file is too big" in str(exc).lower():
+            logger.info("Telegram отклонил слишком большой файл: %s", exc)
+            try:
+                if status_message:
+                    await status_message.edit_text(
+                        f"Файл слишком большой (лимит {settings.max_file_mb} MB)"
+                    )
+                else:
+                    await message.reply(
+                        f"Файл слишком большой (лимит {settings.max_file_mb} MB)"
+                    )
+            except Exception:
+                logger.debug("Не удалось отправить сообщение о большом файле", exc_info=True)
+            return
+        logger.exception("Telegram-ошибка обработки файла")
+        try:
+            if status_message:
+                await status_message.edit_text("Непонятно 🫠")
+            else:
+                await message.reply("Непонятно 🫠")
+        except Exception:
+            logger.debug("Не удалось отправить сообщение об ошибке", exc_info=True)
     except Exception as exc:
         logger.exception("Ошибка обработки сообщения")
         try:
             if status_message:
                 await status_message.edit_text("Непонятно 🫠")
-                await asyncio.sleep(60)
-                await status_message.delete()
             else:
-                await _send_temporary(message, "Непонятно 🫠", 60)
+                await message.reply("Непонятно 🫠")
         except Exception:
-            logger.debug("Не удалось оформить сообщение об ошибке", exc_info=True)
+            logger.debug("Не удалось отправить сообщение об ошибке", exc_info=True)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

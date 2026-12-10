@@ -144,7 +144,7 @@ Telegram --> bot (aiogram) --> HTTP POST /v1/audio/transcriptions --> STT-сер
 | `STT_MODEL` | `gigaam-v4` | Модель по умолчанию. |
 | `ALLOWED_USERS` | — | ID через запятую, которым доступен бот **в личке**. |
 | `ADMIN_ID` | `ALLOWED_USERS` | ID админов (управление паузой/группами). Если не задан — админы = ALLOWED_USERS. |
-| `MAX_FILE_MB` | `25` | Максимальный размер медиафайла. |
+| `MAX_FILE_MB` | `20` | Максимальный размер медиафайла (лимит Telegram Bot API). |
 | `MAX_CONCURRENT_JOBS` | `1` | Параллельных расшифровок. |
 | `ALLOWED_LANGUAGES` | `ru` | Язык распознавания. |
 | `STATE_FILE` | `bot_state.json` | Путь к файлу состояния (в Docker — в volume). |
